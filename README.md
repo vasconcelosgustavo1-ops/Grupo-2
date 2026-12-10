@@ -1,20 +1,23 @@
 /*
-  PROJETO INTEGRADO ESP32 - GRUPO 2 (FAM / SENAI)
-  Walkie Talkie over ESP-NOW (WTOE) - Base Autoral Evoluida (Anexo E)
+  PROJETO INTEGRADO ESP32 - FAM / SENAI
+  Sprint 1: OLED I2C + bateria ADC (media movel sem bloqueio) + calibracao
+  Sprint 2: ESP-NOW + Ping-Pong (RTT ms) + LED + icone RSSI (4 barras)
+  Sprint 3: microfone I2S (driver novo i2s_std.h) + DMA + RMS + VU-meter
+  Sprint 4: reproducao de audio MAX98357A (removida do escopo)
+  Sprint 5: botao PTT (GPIO 25) com interrupcao, debounce e anticolisao
 
-  Sprint 1: OLED SSD1306Wire (I2C), icones, bateria 100k/100k + media movel (32).
-  Sprint 2: MAC, ESP-NOW, callbacks TX/RX, telemetria, PING/PONG (RTT) e RSSI em barras.
-  Sprint 3: Microfone INMP441 via I2S RX (driver i2s_std.h Core 3.x), RMS e VU-Meter.
-  Sprint 4: Removida do escopo (sem amplificador MAX98357A / alto-falante).
-  Sprint 5: Botao PTT com interrupcao (ISR) + debounce, controle TX/RX e status no OLED.
+  Compatibilidade-alvo: Arduino-ESP32 Core 3.x
+  Bibliotecas:
+  - ThingPulse ESP8266 and ESP32 OLED driver (SSD1306Wire)
+  - ESP32 Arduino Core (WiFi, ESP-NOW, driver/i2s_std.h)
 
-  Bibliotecas necessarias:
-    - ThingPulse ESP8266 and ESP32 OLED driver for SSD1306 displays (SSD1306Wire)
-    - Arduino-ESP32 Core 3.x
+  LIGACAO DO BOTAO PTT:
+  - Um terminal no GPIO 25 e o outro no GND (usa INPUT_PULLUP interno).
 
-  INSTRUCOES DE GRAVACAO:
-    - Placa #1: manter #define DEVICE_ID 1
-    - Placa #2: alterar para #define DEVICE_ID 2
+  IMPORTANTE:
+  1) Grave ESTE MESMO sketch nas duas placas.
+  2) Na placa #1, mantenha DEVICE_ID = 1 (tem prioridade no PTT).
+  3) Na placa #2, altere DEVICE_ID para 2 antes de gravar.
 */
 
 #include <Arduino.h>
@@ -23,14 +26,14 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
-#include <esp_idf_version.h>
 #include "driver/i2s_std.h"
 #include <math.h>
 #include <string.h>
 
 // =====================================================
-// 1. IDENTIFICACAO DA PLACA E MACS REAIS DO GRUPO 2
+// 1. IDENTIFICACAO DA PLACA
 // =====================================================
+
 // ESP32 #1: 84:CC:A8:5C:8C:80
 // ESP32 #2: 84:CC:A8:5D:0C:9C
 #define DEVICE_ID 1   // Na segunda placa, trocar para 2
@@ -44,173 +47,173 @@ const char* nomeDispositivo = "ESP32 #2";
 #endif
 
 // =====================================================
-// 2. PINOS E HARDWARE (PADRAO GRUPO 2)
+// 2. PINOS E DISPLAY OLED - SPRINT 1
 // =====================================================
-#define OLED_SDA         5
-#define OLED_SCL         4
-#define OLED_ADDR        0x3C
+
+#define OLED_SDA 5
+#define OLED_SCL 4
+#define OLED_ADDR 0x3C
 
 #define PINO_ADC_BATERIA 34
-#define PINO_LED         2
-#define PINO_PTT         25   // Botao PTT entre GPIO 25 e GND (INPUT_PULLUP)
-
-#define PIN_BCLK         18
-#define PIN_WS           19
-#define PIN_SD           23
+#define PINO_LED 2
+#define PINO_PTT 25
 
 SSD1306Wire display(OLED_ADDR, OLED_SDA, OLED_SCL);
 
 // =====================================================
-// 3. BATERIA - DIVISOR 100k/100k E MEDIA MOVEL (SPRINT 1)
+// 3. MEDICAO DA BATERIA - ADC (SEM BLOQUEIO)
 // =====================================================
+
 const float R1 = 100000.0f;
 const float R2 = 100000.0f;
 const int N_AMOSTRAS = 32;
 
-// Ajustar apos comparacao com multimetro na bancada
+// Ajustar A_CAL e B_CAL comparando com multimetro.
 const float A_CAL = 1.0000f;
 const float B_CAL = 0.0000f;
-const float BAT_MIN = 3.00f;  // 0% bateria 18650
-const float BAT_MAX = 4.20f;  // 100% bateria 18650
 
-uint32_t bufferBat[N_AMOSTRAS] = {};
-uint64_t somaBat = 0;
-uint8_t indiceBat = 0;
-float tensaoBateria = 0.0f;
+uint32_t amostrasBat[N_AMOSTRAS] = {0};
+uint32_t somaBat_mV = 0;
+int indiceBat = 0;
+int amostrasValidasBat = 0;
+float tensaoBateriaAtual = 0.0f;
 
-void iniciarMediaMovelBateria() {
-  somaBat = 0;
-  indiceBat = 0;
-  for (int i = 0; i < N_AMOSTRAS; i++) {
-    bufferBat[i] = analogReadMilliVolts(PINO_ADC_BATERIA);
-    somaBat += bufferBat[i];
-    delay(2);
+void atualizarBateria() {
+  uint32_t leitura_mV = analogReadMilliVolts(PINO_ADC_BATERIA);
+
+  if (amostrasValidasBat < N_AMOSTRAS) {
+    amostrasBat[indiceBat] = leitura_mV;
+    somaBat_mV += leitura_mV;
+    amostrasValidasBat++;
+  } else {
+    somaBat_mV -= amostrasBat[indiceBat];
+    amostrasBat[indiceBat] = leitura_mV;
+    somaBat_mV += leitura_mV;
   }
-}
 
-float lerTensaoBateria() {
-  somaBat -= bufferBat[indiceBat];
-  bufferBat[indiceBat] = analogReadMilliVolts(PINO_ADC_BATERIA);
-  somaBat += bufferBat[indiceBat];
   indiceBat = (indiceBat + 1) % N_AMOSTRAS;
 
-  float vPino = (somaBat / (float)N_AMOSTRAS) / 1000.0f;
+  float vPino = (somaBat_mV / (float)amostrasValidasBat) / 1000.0f;
   float vBateria = vPino * ((R1 + R2) / R2);
-  return (A_CAL * vBateria) + B_CAL;
-}
-
-int calcularPercentualBateria(float volts) {
-  float pct = 100.0f * (volts - BAT_MIN) / (BAT_MAX - BAT_MIN);
-  return constrain((int)lroundf(pct), 0, 100);
+  tensaoBateriaAtual = (A_CAL * vBateria) + B_CAL;
 }
 
 // =====================================================
-// 4. PROTOCOLO ESP-NOW - TELEMETRIA, PING/PONG E PTT
+// 4. BOTAO PTT (INTERRUPCAO + DEBOUNCE) - SPRINT 5
 // =====================================================
-enum TipoPacote : uint8_t {
-  PACOTE_TELEMETRIA = 1,
-  PACOTE_PING       = 2,
-  PACOTE_PONG       = 3,
-  PACOTE_PTT_ON     = 4,
-  PACOTE_PTT_OFF    = 5
+
+const unsigned long DEBOUNCE_PTT_US = 50000; // 50 ms
+
+volatile bool pttLocalPressionado = false;
+volatile bool pttEstadoAlterado = false;
+volatile uint32_t ultimaInterrupcaoPTT = 0;
+
+bool pttRemotoPressionado = false;
+unsigned long ultimoContatoRemoto = 0;
+const unsigned long TIMEOUT_PTT_REMOTO_MS = 2500;
+
+enum ModoRadio {
+  MODO_LIVRE = 0,
+  MODO_TX,
+  MODO_RX
 };
-
-struct __attribute__((packed)) PacoteRede {
-  uint8_t tipo;
-  uint8_t identificador;
-  uint32_t contador;
-  uint32_t timestamp;
-  float tensaoBateria;
-  float rmsAudio;
-};
-
-PacoteRede ultimoPacoteRecebido = {};
-uint32_t contadorEnvio = 0;
-
-// Separacao entre evento novo (piscar LED/Serial) e historico (OLED)
-volatile bool novoPacoteEvento = false;
-volatile bool jaRecebeuPacote = false;
-volatile int rssiRecebido = -100;
-volatile unsigned long ultimoContatoMs = 0;
-
-// Controle Ping-Pong / RTT
-volatile bool pongPendente = false;
-PacoteRede dadosPongPendente = {};
-uint32_t seqUltimoPing = 0;
-uint32_t rttMs = 0;
-uint32_t falhasEnvio = 0;
-bool radioPronto = false;
-
-// Controle PTT (Sprint 5)
-volatile bool isrPttAcionada = false;
-bool estadoBotaoPtt = false;
-bool pttLocal = false;
-volatile bool pttRemoto = false;
-volatile unsigned long ultimoPttRemotoMs = 0;
-unsigned long ultimoDebounceMs = 0;
-const unsigned long DEBOUNCE_PTT_MS = 40;
 
 void IRAM_ATTR isrBotaoPTT() {
-  isrPttAcionada = true;
-}
-
-// Callback de envio (compativel com Arduino-ESP32 Core 3.x)
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
-void aoEnviarDados(const wifi_tx_info_t* info, esp_now_send_status_t status) {
-#else
-void aoEnviarDados(const uint8_t* mac_addr, esp_now_send_status_t status) {
-#endif
-  if (status != ESP_NOW_SEND_SUCCESS) {
-    falhasEnvio++;
+  uint32_t agoraUs = micros();
+  if ((agoraUs - ultimaInterrupcaoPTT) >= DEBOUNCE_PTT_US) {
+    ultimaInterrupcaoPTT = agoraUs;
+    bool pressionado = (digitalRead(PINO_PTT) == LOW);
+    if (pressionado != pttLocalPressionado) {
+      pttLocalPressionado = pressionado;
+      pttEstadoAlterado = true;
+    }
   }
 }
 
-// Callback de recepcao
-void aoReceberDados(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
-  if (!info || !data || len != (int)sizeof(PacoteRede)) return;
-  if (memcmp(info->src_addr, macDestino, 6) != 0) return;
+// Arbitragem anticolisao: DEVICE_ID == 1 tem prioridade se ambas apertarem juntas.
+ModoRadio obterModoRadio() {
+  bool local = pttLocalPressionado;
+  bool remoto = pttRemotoPressionado;
 
-  PacoteRede p;
-  memcpy(&p, data, sizeof(PacoteRede));
+#if DEVICE_ID == 1
+  if (local) return MODO_TX;
+  if (remoto) return MODO_RX;
+  return MODO_LIVRE;
+#else
+  if (remoto) return MODO_RX; // Placa #1 tem prioridade
+  if (local) return MODO_TX;
+  return MODO_LIVRE;
+#endif
+}
 
-  if (info->rx_ctrl != nullptr) {
+const char* textoModoRadio(ModoRadio modo) {
+  switch (modo) {
+    case MODO_TX: return "FALANDO (TX)";
+    case MODO_RX: return "ESCUTANDO (RX)";
+    default:      return "LIVRE";
+  }
+}
+
+// =====================================================
+// 5. ESP-NOW - PING-PONG, RTT E TELEMETRIA - SPRINT 2
+// =====================================================
+
+enum TipoPacote : uint8_t {
+  TIPO_PING = 1,
+  TIPO_PONG = 2,
+  TIPO_PTT  = 3
+};
+
+struct Telemetria {
+  uint8_t tipo;
+  uint8_t pttAtivo;
+  uint32_t identificador;
+  uint32_t contador;
+  uint32_t timestampUs;
+  float tensaoBateria;
+  float rmsAudio;
+  float ultimoRttMs;
+};
+
+Telemetria dadosRecebidos = {};
+uint32_t contadorEnvio = 0;
+
+volatile bool novoPacoteRecebido = false;
+volatile bool precisaResponderPong = false;
+bool jaRecebeuPacote = false;
+volatile int rssiRecebido = -127;
+float rttAtualMs = -1.0f;
+
+unsigned long ultimoEnvioPing = 0;
+unsigned long ultimoPisca = 0;
+bool ledEstado = false;
+
+void aoReceberDados(const esp_now_recv_info_t* info,
+                    const uint8_t* data, int len) {
+  if (len != sizeof(Telemetria)) return;
+
+  memcpy(&dadosRecebidos, data, sizeof(Telemetria));
+
+  if (info != nullptr && info->rx_ctrl != nullptr) {
     rssiRecebido = info->rx_ctrl->rssi;
   }
-  ultimoContatoMs = millis();
-  jaRecebeuPacote = true;
 
-  if (p.tipo == PACOTE_PING) {
-    dadosPongPendente = p;
-    pongPendente = true;
-  } else if (p.tipo == PACOTE_PONG) {
-    if (p.contador == seqUltimoPing) {
-      rttMs = millis() - p.timestamp;
-    }
-  } else if (p.tipo == PACOTE_PTT_ON) {
-    pttRemoto = true;
-    ultimoPttRemotoMs = millis();
-  } else if (p.tipo == PACOTE_PTT_OFF) {
-    pttRemoto = false;
+  if (dadosRecebidos.tipo == TIPO_PING) {
+    precisaResponderPong = true;
   }
 
-  ultimoPacoteRecebido = p;
-  novoPacoteEvento = true;
+  novoPacoteRecebido = true;
 }
 
 bool iniciarESPNow() {
   WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
   WiFi.setSleep(false);
-
-  Serial.print("MAC deste ESP32: ");
-  Serial.println(WiFi.macAddress());
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("ERRO: nao foi possivel iniciar ESP-NOW.");
     return false;
   }
 
-  esp_now_register_send_cb(aoEnviarDados);
   esp_now_register_recv_cb(aoReceberDados);
 
   esp_now_peer_info_t peerInfo = {};
@@ -224,153 +227,155 @@ bool iniciarESPNow() {
     return false;
   }
 
-  Serial.println("ESP-NOW inicializado com sucesso.");
+  Serial.print("ESP-NOW pronto. Destino: ");
+  for (int i = 0; i < 6; i++) {
+    if (i) Serial.print(":");
+    if (macDestino[i] < 16) Serial.print("0");
+    Serial.print(macDestino[i], HEX);
+  }
+  Serial.println();
+
   return true;
 }
 
-bool enviarPacote(uint8_t tipo, uint32_t seqPersonalizada = 0, uint32_t tsPersonalizado = 0) {
-  if (!radioPronto) return false;
-
-  PacoteRede pacote = {};
+void enviarPacote(TipoPacote tipo, uint32_t contador, uint32_t timestampUs,
+                  float bateria, float rms) {
+  Telemetria pacote;
   pacote.tipo = tipo;
+  pacote.pttAtivo = pttLocalPressionado ? 1 : 0;
   pacote.identificador = DEVICE_ID;
-  pacote.tensaoBateria = tensaoBateria;
-  pacote.rmsAudio = 0.0f;
+  pacote.contador = contador;
+  pacote.timestampUs = timestampUs;
+  pacote.tensaoBateria = bateria;
+  pacote.rmsAudio = rms;
+  pacote.ultimoRttMs = rttAtualMs;
 
-  if (tipo == PACOTE_PONG) {
-    pacote.contador = seqPersonalizada;
-    pacote.timestamp = tsPersonalizado;
-  } else {
-    pacote.contador = ++contadorEnvio;
-    pacote.timestamp = millis();
-    if (tipo == PACOTE_PING) {
-      seqUltimoPing = pacote.contador;
-    }
+  esp_err_t resultado = esp_now_send(
+    macDestino,
+    (const uint8_t*)&pacote,
+    sizeof(pacote)
+  );
+
+  if (resultado != ESP_OK) {
+    Serial.printf("Falha ao enviar ESP-NOW: %d\n", resultado);
   }
-
-  esp_err_t res = esp_now_send(macDestino, (const uint8_t*)&pacote, sizeof(pacote));
-  return (res == ESP_OK);
 }
 
 // =====================================================
-// 5. MICROFONE I2S (INMP441) + RMS (SPRINT 3 - CORE 3.x)
+// 6. MICROFONE I2S (DRIVER NOVO) + DMA + RMS - SPRINT 3
 // =====================================================
+
+#define PIN_BCLK 18
+#define PIN_WS   19
+#define PIN_SD   23
+
 const int SAMPLE_RATE = 16000;
 const int TAMANHO_BUFFER = 128;
+
 int32_t bufferI2S[TAMANHO_BUFFER];
 float rmsAtual = 0.0f;
 bool i2sPronto = false;
-i2s_chan_handle_t rxHandle = nullptr;
+
+i2s_chan_handle_t rx_handle = NULL;
 
 bool configurarI2SMicrofone() {
   i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-  if (i2s_new_channel(&chan_cfg, nullptr, &rxHandle) != ESP_OK) {
-    Serial.println("ERRO ao criar canal I2S RX.");
+  chan_cfg.dma_desc_num = 4;
+  chan_cfg.dma_frame_num = TAMANHO_BUFFER;
+
+  esp_err_t erro = i2s_new_channel(&chan_cfg, NULL, &rx_handle);
+  if (erro != ESP_OK) {
+    Serial.printf("ERRO ao criar canal I2S: %d\n", erro);
     return false;
   }
 
-  i2s_std_config_t std_cfg = {};
-  std_cfg.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE);
-  std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(
-    I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO
-  );
-  std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT; // Pino L/R do INMP441 no GND
-  std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
-  std_cfg.gpio_cfg.bclk = (gpio_num_t)PIN_BCLK;
-  std_cfg.gpio_cfg.ws   = (gpio_num_t)PIN_WS;
-  std_cfg.gpio_cfg.dout = I2S_GPIO_UNUSED;
-  std_cfg.gpio_cfg.din  = (gpio_num_t)PIN_SD;
+  i2s_std_config_t std_cfg = {
+    .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+    .gpio_cfg = {
+      .mclk = I2S_GPIO_UNUSED,
+      .bclk = (gpio_num_t)PIN_BCLK,
+      .ws   = (gpio_num_t)PIN_WS,
+      .dout = I2S_GPIO_UNUSED,
+      .din  = (gpio_num_t)PIN_SD,
+      .invert_flags = {
+        .mclk_inv = false,
+        .bclk_inv = false,
+        .ws_inv   = false,
+      },
+    },
+  };
+  std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT; // INMP441 com L/R no GND
 
-  if (i2s_channel_init_std_mode(rxHandle, &std_cfg) != ESP_OK) {
-    Serial.println("ERRO ao configurar modo STD do I2S.");
+  erro = i2s_channel_init_std_mode(rx_handle, &std_cfg);
+  if (erro != ESP_OK) {
+    Serial.printf("ERRO ao inicializar modo STD I2S: %d\n", erro);
+    i2s_del_channel(rx_handle);
+    rx_handle = NULL;
     return false;
   }
-  if (i2s_channel_enable(rxHandle) != ESP_OK) {
-    Serial.println("ERRO ao habilitar canal I2S.");
+
+  erro = i2s_channel_enable(rx_handle);
+  if (erro != ESP_OK) {
+    Serial.printf("ERRO ao habilitar canal I2S: %d\n", erro);
+    i2s_del_channel(rx_handle);
+    rx_handle = NULL;
     return false;
   }
 
-  Serial.println("I2S RX (i2s_std.h) configurado: 16kHz / 32 bits.");
+  Serial.println("I2S (driver novo) configurado para receber audio.");
   return true;
 }
 
-// Calcula RMS removendo o offset medio do bloco (logica original Grupo 2)
 float calcularRMS(int32_t* samples, int count) {
   if (count <= 0) return 0.0f;
 
+  double soma = 0.0;
   double media = 0.0;
+
   for (int i = 0; i < count; i++) {
-    media += (samples[i] >> 14);
+    int32_t amostra = samples[i] >> 14;
+    media += amostra;
   }
   media /= count;
 
-  double soma = 0.0;
   for (int i = 0; i < count; i++) {
     double amostra = (double)(samples[i] >> 14) - media;
     soma += amostra * amostra;
   }
+
   return (float)sqrt(soma / count);
 }
 
 void atualizarLeituraAudio() {
-  if (!i2sPronto || !rxHandle) return;
+  if (!i2sPronto || rx_handle == NULL) return;
 
   size_t bytesLidos = 0;
-  esp_err_t res = i2s_channel_read(
-    rxHandle, bufferI2S, sizeof(bufferI2S), &bytesLidos, pdMS_TO_TICKS(10)
+  esp_err_t resultado = i2s_channel_read(
+    rx_handle,
+    bufferI2S,
+    sizeof(bufferI2S),
+    &bytesLidos,
+    10
   );
-  if (res == ESP_OK && bytesLidos > 0) {
+
+  if (resultado == ESP_OK && bytesLidos > 0) {
     int quantidade = bytesLidos / sizeof(int32_t);
     rmsAtual = calcularRMS(bufferI2S, quantidade);
   }
 }
 
 // =====================================================
-// 6. INTERFACE OLED E ICONES (SSD1306Wire)
+// 7. INTERFACE OLED: LOGOS, ICONE SINAL, PAINEL E VU
 // =====================================================
-bool radioOnline() {
-  return radioPronto && jaRecebeuPacote && (millis() - ultimoContatoMs < 4000);
-}
-
-void desenharIconeBateria(int x, int y, int percentual) {
-  display.drawRect(x, y, 18, 9);
-  display.fillRect(x + 18, y + 2, 2, 5);
-  int largura = map(constrain(percentual, 0, 100), 0, 100, 0, 14);
-  if (largura > 0) {
-    display.fillRect(x + 2, y + 2, largura, 5);
-  }
-}
-
-void desenharIconeSinal(int x, int y, int rssi, bool online) {
-  int barras = 0;
-  if (online) {
-    if (rssi >= -55) barras = 4;
-    else if (rssi >= -65) barras = 3;
-    else if (rssi >= -75) barras = 2;
-    else if (rssi >= -85) barras = 1;
-  }
-  for (int i = 0; i < 4; i++) {
-    int h = 3 + (i * 2);
-    int py = y + 9 - h;
-    if (i < barras) display.fillRect(x + i * 4, py, 3, h);
-    else display.drawRect(x + i * 4, py, 3, h);
-  }
-}
-
-void desenharIconeMicrofone(int x, int y) {
-  display.fillRect(x + 2, y, 5, 6);
-  display.drawHorizontalLine(x + 1, y + 7, 7);
-  display.drawVerticalLine(x + 4, y + 7, 3);
-  display.drawHorizontalLine(x + 2, y + 10, 5);
-}
 
 void desenharLogoFAM() {
   display.clear();
   display.setTextAlignment(TEXT_ALIGN_CENTER);
   display.setFont(ArialMT_Plain_24);
-  display.drawString(64, 10, "FAM");
+  display.drawString(64, 14, "FAM");
   display.setFont(ArialMT_Plain_10);
-  display.drawString(64, 40, "Faculdade de Americana");
+  display.drawString(64, 43, "Faculdade de Americana");
   display.display();
 }
 
@@ -378,93 +383,129 @@ void desenharLogoSENAI() {
   display.clear();
   display.setTextAlignment(TEXT_ALIGN_CENTER);
   display.setFont(ArialMT_Plain_24);
-  display.drawString(64, 8, "SENAI");
+  display.drawString(64, 14, "SENAI");
   display.setFont(ArialMT_Plain_10);
-  display.drawString(64, 38, "Servico Nacional de");
-  display.drawString(64, 50, "Aprendizagem Industrial");
+  display.drawString(64, 43, "Servico Nacional de");
+  display.drawString(64, 54, "Aprendizagem Industrial");
   display.display();
 }
 
-void desenharTelaPrincipal() {
-  bool online = radioOnline();
-  int pctBat = calcularPercentualBateria(tensaoBateria);
+void desenharIconeSinal(int x, int y, int rssi, bool conectado) {
+  int barras = 0;
+  if (conectado) {
+    if (rssi >= -60)      barras = 4;
+    else if (rssi >= -70) barras = 3;
+    else if (rssi >= -80) barras = 2;
+    else if (rssi >= -90) barras = 1;
+  }
+
+  const int larguraBarra = 3;
+  const int espaco = 2;
+  const int alturaMax = 12;
+
+  for (int i = 0; i < 4; i++) {
+    int altura = (i + 1) * 3; // 3, 6, 9, 12 px
+    int bx = x + i * (larguraBarra + espaco);
+    int by = y + (alturaMax - altura);
+
+    if (i < barras) {
+      display.fillRect(bx, by, larguraBarra, altura);
+    } else {
+      display.drawRect(bx, by, larguraBarra, altura);
+    }
+  }
+}
+
+void desenharPainel(float bateria) {
+  ModoRadio modo = obterModoRadio();
 
   display.clear();
   display.setTextAlignment(TEXT_ALIGN_LEFT);
   display.setFont(ArialMT_Plain_10);
 
-  // Barra superior: Microfone | Nome | Sinal | Bateria
-  desenharIconeMicrofone(0, 0);
-  display.drawString(12, 0, nomeDispositivo);
-  desenharIconeSinal(82, 0, rssiRecebido, online);
-  desenharIconeBateria(106, 0, pctBat);
+  // Linha 0: Nome da placa + icone de sinal (4 barras)
+  display.drawString(0, 0, nomeDispositivo);
+  desenharIconeSinal(108, 0, rssiRecebido, jaRecebeuPacote);
 
-  // Status PTT / Radio (Sprint 5)
-  if (pttLocal) {
-    display.drawString(0, 14, "STATUS: FALANDO (TX)");
-  } else if (pttRemoto && online) {
-    display.drawString(0, 14, "STATUS: ESCUTANDO (RX)");
-  } else {
-    display.drawString(0, 14, online ? "STATUS: ONLINE" : "STATUS: AGUARDANDO");
-  }
+  // Linha 1: Status PTT
+  display.drawString(0, 13, textoModoRadio(modo));
 
-  // Bateria e Telemetria (sem cortar na borda de 64px)
-  display.drawString(0, 26, "Bat: " + String(tensaoBateria, 2) + "V (" + String(pctBat) + "%)");
+  // Linha 2: Bateria
+  display.drawString(0, 26, "Bat: " + String(bateria, 2) + " V");
 
-  if (online) {
-    display.drawString(0, 38, "Rx:#" + String(ultimoPacoteRecebido.contador) +
-                              " RTT:" + String(rttMs) + "ms");
-  } else {
-    display.drawString(0, 38, "Rx: --  RTT: --");
-  }
+  // Linha 3: Envios e Recebidos
+  String recStr = jaRecebeuPacote ? String(dadosRecebidos.contador) : "--";
+  display.drawString(0, 39, "Env:" + String(contadorEnvio) + "  Rec:" + recStr);
 
-  // Barra VU-Meter na base (y=52 ate y=62)
-  const float RMS_MAXIMO = 5000.0f;
-  int larguraVU = constrain((int)(rmsAtual * 124.0f / RMS_MAXIMO), 0, 124);
-  display.drawRect(0, 52, 128, 10);
-  if (larguraVU > 0) {
-    display.fillRect(2, 54, larguraVU, 6);
-  }
+  // Linha 4: RTT e RSSI numerico
+  String rttStr = (rttAtualMs >= 0.0f) ? (String(rttAtualMs, 1) + "ms") : "--";
+  String rssiStr = jaRecebeuPacote ? (String((int)rssiRecebido) + "dBm") : "--";
+  display.drawString(0, 52, "RTT:" + rttStr + " " + rssiStr);
 
   display.display();
 }
 
-// =====================================================
-// 7. LOGICA DO BOTAO PTT (SPRINT 5)
-// =====================================================
-void atualizarPTT() {
+void desenharVUMeter(float rms, float bateria) {
+  ModoRadio modo = obterModoRadio();
+  const float RMS_MAXIMO = 5000.0f;
+  int largura = (int)(rms * 128.0f / RMS_MAXIMO);
+  largura = constrain(largura, 0, 128);
+
+  display.clear();
+  display.setTextAlignment(TEXT_ALIGN_LEFT);
+  display.setFont(ArialMT_Plain_10);
+
+  display.drawString(0, 0, textoModoRadio(modo));
+  desenharIconeSinal(108, 0, rssiRecebido, jaRecebeuPacote);
+
+  display.drawRect(0, 18, 128, 14);
+  if (largura > 0) {
+    display.fillRect(0, 18, largura, 14);
+  }
+
+  display.drawString(0, 38, "RMS: " + String(rms, 1));
+  display.drawString(0, 52, "Bat: " + String(bateria, 2) + " V");
+
+  display.display();
+}
+
+void atualizarDisplay(float bateria) {
+  static unsigned long inicio = millis();
+  static unsigned long ultimaTela = 0;
+  static uint8_t pagina = 0;
+
   unsigned long agora = millis();
 
-  if (isrPttAcionada) {
-    isrPttAcionada = false;
-    ultimoDebounceMs = agora;
-  }
-
-  if (agora - ultimoDebounceMs >= DEBOUNCE_PTT_MS) {
-    bool pressionado = (digitalRead(PINO_PTT) == LOW);
-    if (pressionado != estadoBotaoPtt) {
-      estadoBotaoPtt = pressionado;
-      Serial.println(pressionado ? "PTT PRESSIONADO" : "PTT LIBERADO");
+  // Logos nos primeiros 10 segundos
+  if (agora - inicio < 10000) {
+    if (agora - ultimaTela >= 5000 || ultimaTela == 0) {
+      ultimaTela = agora;
+      if (pagina == 0) desenharLogoFAM();
+      else desenharLogoSENAI();
+      pagina = 1 - pagina;
     }
+    return;
   }
 
-  // Anti-colisao: se ambos apertarem juntos, DEVICE_ID 1 tem prioridade
-  bool possoFalar = estadoBotaoPtt && (!pttRemoto || DEVICE_ID == 1);
-  if (possoFalar != pttLocal) {
-    pttLocal = possoFalar;
-    digitalWrite(PINO_LED, pttLocal ? HIGH : LOW);
-    enviarPacote(pttLocal ? PACOTE_PTT_ON : PACOTE_PTT_OFF);
+  // Se PTT estiver ativo (TX ou RX), fixa no VU-Meter em tempo real
+  if (obterModoRadio() != MODO_LIVRE) {
+    desenharVUMeter(rmsAtual, bateria);
+    return;
   }
 
-  // Timeout de seguranca caso PACOTE_PTT_OFF se perca no ar
-  if (pttRemoto && (agora - ultimoPttRemotoMs > 2000)) {
-    pttRemoto = false;
+  // Em modo livre, alterna entre Painel e VU-Meter a cada 1,5 s
+  if (agora - ultimaTela >= 1500) {
+    ultimaTela = agora;
+    if (pagina == 0) desenharPainel(bateria);
+    else desenharVUMeter(rmsAtual, bateria);
+    pagina = 1 - pagina;
   }
 }
 
 // =====================================================
-// 8. SETUP E LOOP PRINCIPAL
+// 8. SETUP
 // =====================================================
+
 void setup() {
   Serial.begin(115200);
   delay(300);
@@ -472,106 +513,125 @@ void setup() {
   pinMode(PINO_LED, OUTPUT);
   digitalWrite(PINO_LED, LOW);
 
+  // Botao PTT com pull-up interno e interrupcao nas duas bordas
   pinMode(PINO_PTT, INPUT_PULLUP);
+  pttLocalPressionado = (digitalRead(PINO_PTT) == LOW);
   attachInterrupt(digitalPinToInterrupt(PINO_PTT), isrBotaoPTT, CHANGE);
 
-  // Display OLED
+  // Display OLED via I2C
   display.init();
   display.flipScreenVertically();
   display.clear();
-  display.setTextAlignment(TEXT_ALIGN_CENTER);
-  display.setFont(ArialMT_Plain_16);
-  display.drawString(64, 24, "Sistema Pronto");
+  display.drawString(0, 0, "Iniciando sistema...");
   display.display();
-  delay(1000);
 
-  // ADC Bateria
+  // ADC da bateria
   analogReadResolution(12);
   analogSetPinAttenuation(PINO_ADC_BATERIA, ADC_11db);
-  iniciarMediaMovelBateria();
-  tensaoBateria = lerTensaoBateria();
+  pinMode(PINO_ADC_BATERIA, INPUT);
+  atualizarBateria();
 
-  // I2S e ESP-NOW
+  // Inicializa I2S e ESP-NOW
   i2sPronto = configurarI2SMicrofone();
-  radioPronto = iniciarESPNow();
+  bool radioPronto = iniciarESPNow();
 
-  Serial.println("====================================");
-  Serial.println("Sistema Pronto! - Projeto Grupo 2");
+  Serial.println("--------------------------------");
+  Serial.println("Projeto integrado ESP32");
   Serial.println(nomeDispositivo);
-  Serial.printf("I2S: %s | ESP-NOW: %s\n", i2sPronto ? "OK" : "FALHA",
-                                         radioPronto ? "OK" : "FALHA");
-  Serial.println("====================================");
+  Serial.printf("I2S: %s\n", i2sPronto ? "OK" : "FALHA");
+  Serial.printf("ESP-NOW: %s\n", radioPronto ? "OK" : "FALHA");
+  Serial.println("--------------------------------");
 }
 
+// =====================================================
+// 9. LOOP PRINCIPAL
+// =====================================================
+
 void loop() {
-  static unsigned long inicioMs = millis();
-  static unsigned long ultimaBatMs = 0;
-  static unsigned long ultimoPingMs = 0;
-  static unsigned long ultimoHeartbeatPttMs = 0;
-  static unsigned long ultimaTelaMs = 0;
-  static unsigned long ultimoPiscaMs = 0;
-  static bool ledPiscando = false;
+  static unsigned long ultimaAmostraBat = 0;
+  static unsigned long ultimoLogSerial = 0;
+  static unsigned long ultimaAtualizacaoTela = 0;
 
   unsigned long agora = millis();
 
-  // 1. Atualiza PTT e le audio I2S
-  atualizarPTT();
+  // 1. Amostra bateria a cada 30 ms sem bloquear o loop
+  if (agora - ultimaAmostraBat >= 30) {
+    ultimaAmostraBat = agora;
+    atualizarBateria();
+  }
+
+  // 2. Leitura de audio I2S + calculo RMS
   atualizarLeituraAudio();
 
-  // 2. Responde PONG imediatamente se recebeu PING
-  if (pongPendente) {
-    pongPendente = false;
-    enviarPacote(PACOTE_PONG, dadosPongPendente.contador, dadosPongPendente.timestamp);
+  // 3. Se o botao PTT mudou de estado, avisa a outra placa imediatamente
+  if (pttEstadoAlterado) {
+    pttEstadoAlterado = false;
+    enviarPacote(TIPO_PTT, contadorEnvio, micros(), tensaoBateriaAtual, rmsAtual);
+    Serial.printf("PTT local: %s | Modo: %s\n",
+                  pttLocalPressionado ? "PRESSIONADO" : "SOLTO",
+                  textoModoRadio(obterModoRadio()));
   }
 
-  // 3. Mantem PTT_ON vivo enquanto segura o botao (heartbeat 800 ms)
-  if (pttLocal && (agora - ultimoHeartbeatPttMs >= 800)) {
-    ultimoHeartbeatPttMs = agora;
-    enviarPacote(PACOTE_PTT_ON);
+  // 4. Placa #1 inicia o PING a cada 1 segundo
+#if DEVICE_ID == 1
+  if (agora - ultimoEnvioPing >= 1000) {
+    ultimoEnvioPing = agora;
+    contadorEnvio++;
+    enviarPacote(TIPO_PING, contadorEnvio, micros(), tensaoBateriaAtual, rmsAtual);
+  }
+#endif
+
+  // 5. Placa #2 responde PONG imediatamente ao receber PING
+  if (precisaResponderPong) {
+    precisaResponderPong = false;
+    contadorEnvio++;
+    enviarPacote(TIPO_PONG, dadosRecebidos.contador, dadosRecebidos.timestampUs,
+                 tensaoBateriaAtual, rmsAtual);
   }
 
-  // 4. Envia PING a cada 1 segundo quando canal esta livre
-  if (!pttLocal && !pttRemoto && (agora - ultimoPingMs >= 1000)) {
-    ultimoPingMs = agora;
-    enviarPacote(PACOTE_PING);
-  }
+  // 6. Processa pacote recebido
+  if (novoPacoteRecebido) {
+    novoPacoteRecebido = false;
+    jaRecebeuPacote = true;
+    ultimoContatoRemoto = agora;
+    pttRemotoPressionado = (dadosRecebidos.pttAtivo == 1);
 
-  // 5. Atualiza media movel da bateria a cada 250 ms
-  if (agora - ultimaBatMs >= 250) {
-    ultimaBatMs = agora;
-    tensaoBateria = lerTensaoBateria();
-  }
-
-  // 6. Sinaliza chegada de pacote no LED (quando nao esta em TX) e Serial
-  if (novoPacoteEvento) {
-    novoPacoteEvento = false;
-    if (!pttLocal) {
-      digitalWrite(PINO_LED, HIGH);
-      ultimoPiscaMs = agora;
-      ledPiscando = true;
+    if (dadosRecebidos.tipo == TIPO_PONG && dadosRecebidos.contador == contadorEnvio) {
+      rttAtualMs = (micros() - dadosRecebidos.timestampUs) / 1000.0f;
+    } else if (dadosRecebidos.tipo == TIPO_PING) {
+      rttAtualMs = dadosRecebidos.ultimoRttMs;
     }
-    Serial.printf("RX Disp #%u | Tipo:%u | Seq:%lu | Bat:%.2fV | RSSI:%ddBm | RTT:%lums\n",
-                  ultimoPacoteRecebido.identificador,
-                  ultimoPacoteRecebido.tipo,
-                  (unsigned long)ultimoPacoteRecebido.contador,
-                  ultimoPacoteRecebido.tensaoBateria,
-                  (int)rssiRecebido,
-                  (unsigned long)rttMs);
+
+    digitalWrite(PINO_LED, HIGH);
+    ultimoPisca = agora;
+    ledEstado = true;
   }
-  if (ledPiscando && !pttLocal && (agora - ultimoPiscaMs >= 100)) {
+
+  // Timeout de seguranca caso a outra placa perca sinal segurando o PTT
+  if (pttRemotoPressionado && (agora - ultimoContatoRemoto >= TIMEOUT_PTT_REMOTO_MS)) {
+    pttRemotoPressionado = false;
+  }
+
+  // Apaga o LED apos 100 ms
+  if (ledEstado && (agora - ultimoPisca >= 100)) {
     digitalWrite(PINO_LED, LOW);
-    ledPiscando = false;
+    ledEstado = false;
   }
 
-  // 7. Telas de abertura FAM/SENAI nos primeiros 6s; depois tela principal
-  if (agora - ultimaTelaMs >= 150) {
-    ultimaTelaMs = agora;
-    if (agora - inicioMs < 3000) {
-      desenharLogoFAM();
-    } else if (agora - inicioMs < 6000) {
-      desenharLogoSENAI();
-    } else {
-      desenharTelaPrincipal();
-    }
+  // Log periodico na Serial (1 s)
+  if (agora - ultimoLogSerial >= 1000) {
+    ultimoLogSerial = agora;
+    Serial.printf("[%s] Bat: %.2f V | RMS: %.1f | RTT: %.1f ms | RSSI: %d dBm\n",
+                  textoModoRadio(obterModoRadio()),
+                  tensaoBateriaAtual,
+                  rmsAtual,
+                  rttAtualMs,
+                  (int)rssiRecebido);
+  }
+
+  // Atualiza display a cada 100 ms
+  if (agora - ultimaAtualizacaoTela >= 100) {
+    ultimaAtualizacaoTela = agora;
+    atualizarDisplay(tensaoBateriaAtual);
   }
 }
